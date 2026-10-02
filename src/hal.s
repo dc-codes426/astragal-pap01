@@ -12,16 +12,20 @@ IO_IN  = $6001              ; read: receive one character (blocks)
 
 .code
 
-; io_init: prepare the I/O hardware.
+; io_init: prepare the I/O hardware. The placeholder ports need no setup,
+; so this does nothing yet. A real serial chip (the ACIA) will be set up here.
 io_init:
-    rts
+    rts                     ; nothing to do
 
 ; io_putc: send the character in A. Preserves A, X, Y.
 io_putc:
-    sta IO_OUT
+    sta IO_OUT              ; writing to the port sends the character
     rts
 
 ; io_getc: wait for a character and return it in A. Preserves X, Y.
+; In the emulator, reading IO_IN waits until a key is pressed. Real hardware
+; won't wait by itself, so its version will need a loop that checks whether
+; a character has arrived.
 io_getc:
-    lda IO_IN
+    lda IO_IN               ; A = the next character typed
     rts

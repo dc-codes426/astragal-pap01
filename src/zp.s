@@ -1,4 +1,11 @@
 ; zp.s -- zero-page variables shared between modules.
+;
+; The zero page is the first 256 bytes of RAM ($0000-$00FF). The CPU reaches
+; it with shorter, faster instructions, and only zero-page variables can be
+; used as pointers (the (ptr),y addressing mode). So the pointers, and the
+; variables used in the tightest loops, live here.
+;
+; Like all of RAM, these are zeroed on reset (see main.s).
 
 .include "astragal.inc"
 
@@ -8,6 +15,6 @@ byteidx: .res 1     ; bits.s: offset of the current byte in that buffer
 bitmask: .res 1     ; bits.s: mask of the current bit in that byte
 val:     .res 2     ; value of a bit field (bits.s, console.s)
 tmp:     .res 1     ; scratch; never preserved across a call
-strptr:  .res 2     ; console.s: string being printed
+strptr:  .res 2     ; console.s: string being printed; main.s: wipe pointer
 wptr:    .res 2     ; bip39.s: pointer into the word list
 widx:    .res 2     ; bip39.s: word index, 0-2047
