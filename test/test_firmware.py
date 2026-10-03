@@ -23,6 +23,17 @@ SIZES = (16, 20, 24, 28, 32)
 SEED_MAX = 32
 
 
+def memory_areas():
+    """{name: (start, size)} for each MEMORY area in astragal.cfg."""
+    with open(os.path.join(HERE, "..", "astragal.cfg")) as f:
+        return {name: (int(start, 16), int(size, 16)) for name, start, size in
+                re.findall(r"^\s*(\w+):\s*start = \$(\w+), size = \$(\w+)",
+                           f.read(), re.M)}
+
+
+AREAS = memory_areas()
+
+
 def parse_show(out):
     """Pull the encodings out of the output of the show command."""
     hexline = re.search(r"^hex +(.*)$", out, re.M).group(1)
@@ -368,6 +379,65 @@ class TestDevice(FirmwareTest):
             self.assertNotIn(seed[chunk:chunk + 4], ram)
         self.assertNotIn(hashlib.sha256(seed).digest()[:4], ram)
         self.assertIn("no seed loaded", self.cmd("s"))
+
+    def test_secret_only_in_secret_region(self):
+        """Between commands, the seed is only in SECRET, and scratch is zero."""
+        seed = bytes.fromhex("8d1fa2e4c03b66572a90f4d1ee09b7c5"
+                             "3a6f8124d0c99e17b2556a03fc48e1d9")
+        codex = ref.codex32_secret(seed, "acdx")
+        words = ref.bip39_mnemonic(seed)
+        bits = "".join(f"{b:08b}" for b in seed)
+        # Pieces of the seed in every form the firmware handles it in.
+        pieces = [seed[i:i + 4] for i in range(0, 32, 4)]
+        pieces.append(hashlib.sha256(seed).digest()[:4])
+        pieces += [seed.hex()[i:i + 8].encode() for i in range(0, 64, 8)]
+        pieces += [codex.upper()[i:i + 8].encode() for i in range(9, 61, 8)]
+        pieces += [" ".join(words[i:i + 2]).encode() for i in range(0, 24, 2)]
+        pieces += [bits[i:i + 32].encode() for i in range(0, 256, 32)]
+
+        start, size = AREAS["SECRET"]
+        commands = [
+            ["i acdx"], ["h " + seed.hex()], ["s"], ["d"],
+            ["b " + bits[:128], bits[128:]], ["c " + codex],
+            ["w " + " ".join(words)],
+            ["w " + " ".join(words[:23] + ["zoo"])],    # bad checksum
+            ["c " + codex[:-1] + "q"],                  # bad checksum
+            ["h " + seed.hex() + "0"],                  # wrong length
+        ]
+        for lines in commands:
+            with self.subTest(command=lines[0][:20]):
+                for line in lines:
+                    self.cmd(line)
+                ram = self.dev.ram()
+                outside = ram[:start] + bytes(size) + ram[start + size:]
+                for piece in pieces:
+                    self.assertNotIn(piece, outside)
+                for area in ("ZPSCR", "SCRATCH"):
+                    a, n = AREAS[area]
+                    self.assertEqual(ram[a:a + n], bytes(n), area)
+                if not lines[0].startswith("i "):   # a seed is loaded
+                    self.assertEqual(ram[start:start + 32], seed)
+
+    def test_wipe_scratch_clears_every_scratch_area(self):
+        """wipe_scratch zeroes ZPSCR, SCRATCH and the stack below SP."""
+        for area in ("ZPSCR", "SCRATCH"):
+            a, n = AREAS[area]
+            self.dev.write(a, b"\xaa" * n)
+        sp = self.dev.mpu.sp
+        self.dev.write(0x100, b"\xaa" * (sp + 1))     # all unused stack
+        secret_start, secret_size = AREAS["SECRET"]
+        self.dev.write(secret_start, b"\x55" * secret_size)
+        self.dev.call("wipe_scratch")
+        ram = self.dev.ram()
+        for area in ("ZPSCR", "SCRATCH"):
+            a, n = AREAS[area]
+            self.assertEqual(ram[a:a + n], bytes(n), area)
+        # call() pushes a 2-byte return address, so the routine sees SP - 2;
+        # everything below that must be zero.
+        self.assertEqual(ram[0x100:0x100 + sp - 1], bytes(sp - 1), "stack")
+        # The kept secret is left alone.
+        self.assertEqual(ram[secret_start:secret_start + secret_size],
+                         b"\x55" * secret_size)
 
     def test_help_and_unknown_command(self):
         self.assertIn("h <hex>", self.cmd("?"))

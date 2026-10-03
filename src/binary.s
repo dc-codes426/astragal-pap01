@@ -10,7 +10,8 @@
 
 .include "astragal.inc"
 
-.bss
+; Working memory, wiped after every command (see astragal.cfg).
+.segment "SCRATCH"
 enclen:  .res 1             ; number of bytes being encoded
 curbyte: .res 1             ; byte being encoded, shifted as its bits go out
 

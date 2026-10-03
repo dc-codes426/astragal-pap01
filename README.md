@@ -28,6 +28,17 @@ W65C02S, written for the ca65 assembler (cc65 toolchain). The memory map in
 | `$6000-$6001` | Console I/O ports (placeholder)          |
 | `$8000-$FFFF` | ROM (AT27C256 OTP EPROM, 32 KB)          |
 
+SRAM is divided by what it may hold:
+
+| Address       | Region    | Holds                                      | Wiped                 |
+|---------------|-----------|--------------------------------------------|-----------------------|
+| `$0000-$00BF` | ZP        | Non-secret pointers                        | On reset              |
+| `$00C0-$00FF` | ZPSCR     | The core's zero-page variables             | After every command   |
+| `$0100-$01FF` | Stack     | Return addresses; unused part may hold leftovers | Unused part after every command |
+| `$0200-$2FFF` | RAM       | Settings and user interface state, never secret | On reset         |
+| `$3000-$37FF` | SCRATCH   | The core's working memory, the typed line  | After every command   |
+| `$3800-$3FFF` | SECRET    | The seed (room reserved for mixing and sharing) | On reset or `x`  |
+
 The ROM image uses about 16 KB: 4.5 KB of code and 11 KB of word list.
 Showing a 256-bit seed in all encodings takes about 0.5 M cycles, which is
 about half a second at 1 MHz.
@@ -97,6 +108,14 @@ turns them into messages. The conventions are at the top of
   anything else. Nothing is ever written outside SRAM. The emulator treats
   any other write as a bus error, and a test checks that no copy of the seed
   survives a wipe.
+- **Secrets in known places.** SRAM is divided by what each part may hold
+  (see `astragal.cfg`). The seed is kept in the SECRET region. Everything
+  the core uses while working, and the typed line, is in SCRATCH or
+  zero-page scratch, which are wiped after every command along with the
+  unused part of the stack. So between commands the seed is only in SECRET.
+  A test runs every command and then searches the rest of RAM for pieces of
+  the seed in each of its forms. SECRET has room reserved for the numbers
+  that mixing and sharing will keep.
 - **codex32 scope.** Only the regular 13-character checksum is supported.
   It covers 128-256 bit seeds. 512-bit seeds need the long checksum and are
   out of scope for phase 1. Shares are checked but not converted, since a

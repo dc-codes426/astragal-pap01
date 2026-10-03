@@ -1,6 +1,9 @@
 ; state.s -- the seed and other state shared between modules.
 ;
-; All of this lives in SRAM and is wiped on reset (see main.s).
+; All of this lives in SRAM and is wiped on reset (see main.s). Each
+; variable is in the region for what it may hold (see astragal.cfg): the
+; seed in SECRET, the working buffers in SCRATCH, and settings in general
+; RAM.
 ;
 ; There are two copies of the seed's bytes. `seed` holds the current seed.
 ; `buf` is the working buffer that every encoding reads from and writes to:
@@ -13,11 +16,18 @@
 
 .include "astragal.inc"
 
-.bss
+; The kept secret, wiped only on reset or the x command.
+.segment "SECRET"
 seed:      .res SEED_MAX    ; the current seed
 seedlen:   .res 1           ; its length in bytes; 0 when no seed is loaded
+
+; Working buffers, wiped after every command.
+.segment "SCRATCH"
 buf:       .res BUF_SIZE    ; working buffer for encoders and decoders
 text:      .res TEXT_MAX+1  ; encoded text, NUL-terminated
+
+; Settings, never secret.
+.bss
 cx_thresh: .res 1           ; codex32 threshold, as a character value
 cx_id:     .res 4           ; codex32 identifier, as character values
 have_id:   .res 1           ; nonzero once cx_id has been set

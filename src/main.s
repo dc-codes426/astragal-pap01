@@ -7,6 +7,16 @@
 
 .include "astragal.inc"
 
+; Start and size of the memory regions, from astragal.cfg.
+.import __ZPSCR_START__, __ZPSCR_SIZE__
+.import __SCRATCH_START__, __SCRATCH_SIZE__
+.import __SECRET_START__, __SECRET_SIZE__
+
+; Checked when linking: the wipe loops below rely on these.
+.assert __SECRET_START__ + __SECRET_SIZE__ = RAM_TOP, error, "RAM_TOP must be the end of SECRET (astragal.cfg)"
+.assert __SCRATCH_SIZE__ .mod 256 = 0, error, "SCRATCH must be a whole number of 256-byte pages"
+.assert __SCRATCH_START__ .mod 256 = 0, error, "SCRATCH must start on a page boundary"
+
 ; The CPU reads these three addresses from the top of ROM ($FFFA-$FFFF).
 .segment "VECTORS"
     .addr interrupt         ; NMI: non-maskable interrupt (unused)
@@ -87,6 +97,7 @@ main_loop:
     asl a                   ; times 2, since each address is 2 bytes
     tax                     ; X = offset of its address in cmd_addrs
     jsr @jump               ; call the command; its rts returns here
+    jsr wipe_scratch        ; clear its working copies of any secret
     bra main_loop           ; then prompt for the next command
 @jump:
     jmp (cmd_addrs,x)       ; go to the address stored at cmd_addrs + X
@@ -94,6 +105,42 @@ main_loop:
     PRINT "ERR unknown command. ? for help."
     jsr newline             ; end the line
     bra main_loop           ; prompt again
+
+; wipe_scratch: zero the working memory that may hold secret data: the
+; zero-page scratch, the SCRATCH region and the unused part of the stack.
+; Called after every command, so that between commands secret data is only
+; in SECRET. Clobbers A, X, Y.
+wipe_scratch:
+    ; Zero-page scratch, one byte at a time.
+    ldx #<(__ZPSCR_SIZE__-1) ; X = offset of its last byte
+@zp:
+    stz <__ZPSCR_START__,x  ; zero the byte at offset X
+    dex                     ; next byte down
+    cpx #$FF                ; went below offset 0?
+    bne @zp                 ; no: carry on
+    ; SCRATCH, one 256-byte page at a time, through strptr.
+    stz strptr              ; pointer = start of SCRATCH
+    lda #>__SCRATCH_START__ ; (it starts on a page boundary)
+    sta strptr+1
+    ldx #>__SCRATCH_SIZE__  ; X = pages to wipe
+    ldy #0                  ; Y = offset within the page
+    lda #0                  ; the value to write
+@page:
+    sta (strptr),y          ; write 0 to strptr + Y
+    iny                     ; next byte; after 255, Y wraps to 0
+    bne @page               ; repeat until the whole page is done
+    inc strptr+1            ; move the pointer to the next page
+    dex                     ; one fewer page left
+    bne @page               ; repeat until all are done
+    ; The unused part of the stack: everything below the stack pointer.
+    ; Values pushed and then pulled (pha, pla) stay there otherwise.
+    tsx                     ; X = stack pointer; $0100+X is the next
+@stack:                     ; free byte, and all below it is unused
+    stz $0100,x             ; zero it
+    dex                     ; next byte down
+    cpx #$FF                ; went below $0100?
+    bne @stack              ; no: carry on
+    rts
 
 ; ---- Commands ---------------------------------------------------------------
 ; Each command's arguments start at linebuf+1, just after the command letter.

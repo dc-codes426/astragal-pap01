@@ -7,7 +7,9 @@
 
 .include "astragal.inc"
 
-.bss
+; The typed line may hold a secret (a seed typed as hex, say), so it is in
+; scratch, wiped after every command (see astragal.cfg).
+.segment "SCRATCH"
 linebuf:   .res LINE_MAX+1  ; the last input line, NUL-terminated
 linelen:   .res 1           ; its length in characters
 

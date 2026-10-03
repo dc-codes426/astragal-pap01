@@ -24,7 +24,8 @@
 
 .include "astragal.inc"
 
-.bss
+; Working memory, wiped after every command (see astragal.cfg).
+.segment "SCRATCH"
 tok:     .res 8             ; word being looked up, lowercase
 toklen:  .res 1             ; number of letters in tok
 nwords:  .res 1             ; words in the mnemonic

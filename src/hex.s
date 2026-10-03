@@ -8,7 +8,8 @@
 
 .include "astragal.inc"
 
-.bss
+; Working memory, wiped after every command (see astragal.cfg).
+.segment "SCRATCH"
 nibbles: .res 1             ; hex digits read so far
 enclen:  .res 1             ; number of bytes being encoded
 

@@ -23,7 +23,8 @@
 
 .include "astragal.inc"
 
-.bss
+; Working memory, wiped after every command (see astragal.cfg).
+.segment "SCRATCH"
 cx_data:  .res CX_DATA_MAX  ; data part, one 5-bit value per character
 cx_len:   .res 1            ; number of values in cx_data
 cx_pos:   .res 1            ; loop position or limit

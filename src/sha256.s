@@ -22,7 +22,8 @@
 
 .include "astragal.inc"
 
-.bss
+; Working memory, wiped after every command (see astragal.cfg).
+.segment "SCRATCH"
 sha_h:   .res 32            ; hash state H0-H7; the result
 sha_v:   .res 32            ; working variables a-h
 sha_w:   .res 256           ; message schedule W0-W63
