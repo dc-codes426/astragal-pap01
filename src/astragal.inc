@@ -3,6 +3,23 @@
 ; Every module includes this file. A symbol listed here with .global or
 ; .globalzp is exported by the module that defines it and imported by the
 ; modules that use it.
+;
+; The firmware has two layers:
+;
+;   Core  hex.s, binary.s, codex32.s, bip39.s (the encodings), and their
+;         helpers bits.s, sha256.s, state.s, text.s. The core converts
+;         between bytes and text. It never prints and never reads input.
+;   UI    main.s, ui.s, console.s, hal.s. The user interface reads
+;         commands, calls the core, and shows the results and errors.
+;
+; Each encoding has the same two routines:
+;
+;   *_decode  text -> bytes. In: A (low) / X (high) = address of a
+;             NUL-terminated string. Out: C=0, the bytes in buf and their
+;             count in A; or C=1 and an error code (E_*) in A.
+;   *_encode  bytes -> text. In: the bytes in buf and their count in A
+;             (16, 20, 24, 28 or 32). Out: the encoded string in text,
+;             NUL-terminated, in the standard's own form.
 
 .setcpu "65C02"
 
@@ -14,6 +31,7 @@ SEED_MIN    = 16            ; smallest supported seed, in bytes (128 bits)
 SEED_MAX    = 32            ; largest supported seed, in bytes (256 bits)
 BUF_SIZE    = SEED_MAX + 2  ; seed + BIP-39 checksum byte + codex32 padding
 LINE_MAX    = 250           ; longest input line, in characters
+TEXT_MAX    = 511           ; longest string in the text buffer
 CX_HDR_LEN  = 6             ; codex32 threshold + identifier + share index
 CX_CHK_LEN  = 13            ; codex32 regular checksum
 CX_DATA_MAX = CX_HDR_LEN + 52 + CX_CHK_LEN
@@ -22,54 +40,90 @@ CX_DATA_MAX = CX_HDR_LEN + 52 + CX_CHK_LEN
 CX_V0       = 15            ; '0', threshold of an unshared secret
 CX_VS       = 16            ; 's', share index of the secret
 
+; ---- Error codes ------------------------------------------------------------
+; Returned in A, with carry set, by the core when it rejects its input. The
+; messages for them are in ui.s, in this order. For two codes the core also
+; returns a detail in X, as noted.
+E_HEX           = 1         ; hex: bad digit, or wrong number of digits
+E_BIN           = 2         ; binary: bad digit, or wrong number of digits
+E_BIP39_COUNT   = 3         ; BIP-39: not 12, 15, 18, 21 or 24 words
+E_BIP39_TOOMANY = 4         ; BIP-39: more than 24 words
+E_BIP39_WORD    = 5         ; BIP-39: unknown word; X = its number, from 1
+E_BIP39_SUM     = 6         ; BIP-39: checksum doesn't match
+E_CX_LENGTH     = 7         ; codex32: not a supported length
+E_CX_TRAILING   = 8         ; codex32: more text after the string
+E_CX_MIXED      = 9         ; codex32: both upper and lower case
+E_CX_HRP        = 10        ; codex32: doesn't start with MS1
+E_CX_THRESH     = 11        ; codex32: threshold isn't a digit
+E_CX_CHAR       = 12        ; codex32: not a codex32 character
+E_CX_THRESH0    = 13        ; codex32: threshold 0 but share index isn't S
+E_CX_SUM        = 14        ; codex32: checksum doesn't match
+E_CX_SHARE      = 15        ; codex32: a share, not the secret; X = its index
+E_CX_ID         = 16        ; codex32: identifier isn't 4 codex32 characters
+E_LAST          = 16        ; the highest error code
+
 ; ---- Zero page (zp.s) -------------------------------------------------------
-.globalzp bptr, byteidx, bitmask, val, tmp, strptr, wptr, widx
+.globalzp bptr, byteidx, bitmask, val, tmp, strptr, wptr, widx, inptr, outptr
 
 ; ---- Shared state (state.s) -------------------------------------------------
-.global seed, seedlen, buf, linebuf, linelen
+.global seed, seedlen, buf, text
 .global cx_thresh, cx_id, have_id
-.global seed_to_buf, buf_to_seed, seed_index, seed_sizes
+.global seed_to_buf, buf_to_seed, buf_pad, seed_index, seed_sizes
 
-; ---- hal.s ------------------------------------------------------------------
-.global io_init, io_putc, io_getc
+; ===== Core ==================================================================
 
-; ---- console.s --------------------------------------------------------------
-.global putc, print_inline, newline, space, print_hex8, print_bits, print_dec8
-.global readline, tolower, toupper, skip_spaces
+; ---- text.s -----------------------------------------------------------------
+.global in_start, in_peek, in_get, in_skip_spaces
+.global out_start, out_putc, out_end
+.global tolower, toupper
 
 ; ---- bits.s -----------------------------------------------------------------
 .global bits_start, bits_get, bits_put, val_align
 
 ; ---- hex.s ------------------------------------------------------------------
-.global hex_parse, hex_print
+.global hex_decode, hex_encode
 
 ; ---- binary.s ---------------------------------------------------------------
-.global bin_parse, bin_print
+.global bin_decode, bin_encode
 
 ; ---- codex32.s --------------------------------------------------------------
-.global cx_decode, cx_encode, cx_print, cx_detail, cx_parse_id
+.global cx_decode, cx_encode, cx_parse_id
+.global cx_data, cx_len     ; the last string's 5-bit values (for ui.s)
+
+; ---- bip39.s ----------------------------------------------------------------
+.global bip39_decode, bip39_encode
+.global bip39_idx           ; the last mnemonic's word indices (for ui.s)
 
 ; ---- sha256.s ---------------------------------------------------------------
 .global sha256_buf, sha_h
 
-; ---- bip39.s ----------------------------------------------------------------
-.global bip39_decode, bip39_show
-
 ; ---- wordlist.s (generated by tools/gen_wordlist.py) ------------------------
 .global wordlist, wl_index
 
+; ===== User interface ========================================================
+
+; ---- hal.s ------------------------------------------------------------------
+.global io_init, io_putc, io_getc
+
+; ---- console.s --------------------------------------------------------------
+.global putc, print_inline, print_str, newline, space, print_dec8, print_bits
+.global readline, linebuf, linelen
+
+; ---- ui.s -------------------------------------------------------------------
+.global show_text, show_hex, show_bin, show_bip39, show_detail
+.global read_binary, show_error
+
 ; ---- Macros -----------------------------------------------------------------
 
-; PRINT "text": print a string constant. Clobbers A, Y.
+; PRINT "text": print a string constant. Clobbers A, Y. User interface only.
 .macro PRINT str
     jsr print_inline
     .asciiz str
 .endmacro
 
-; FAIL "text": print an error line and return with carry set.
-.macro FAIL str
-    PRINT str
-    jsr newline
+; FAIL code: return with carry set and the error code in A. Core only.
+.macro FAIL code
+    lda #code
     sec
     rts
 .endmacro

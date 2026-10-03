@@ -7,12 +7,18 @@
 ;
 ; Every codex32 character stands for a 5-bit number, 0-31: its position in
 ; charset below. So "q" is 0, "p" is 1, ... "l" is 31. This module works
-; with those numbers, and only turns them back into letters when printing.
+; with those numbers, and only turns them back into letters for text.
+;
+; Core module: cx_decode and cx_encode convert between text and bytes, and
+; never print. See astragal.inc for the conventions. codex32 has two more
+; inputs than the other encodings, the threshold and the identifier:
+; cx_decode sets them from the string, cx_parse_id sets the identifier on
+; its own, and cx_encode uses them.
 ;
 ; The parts, in order:
 ;   Checksum  cx_polymod, cx_step, cx_verify, cx_add_checksum
-;   Encoding  cx_encode (seed -> cx_data), cx_print, cx_detail
-;   Decoding  cx_charval, cx_decode (text -> seed), and its three steps
+;   Encoding  cx_encode (bytes -> text)
+;   Decoding  cx_charval, cx_decode (text -> bytes), and its three steps
 ;             cx_scan, cx_read and cx_check; also cx_parse_id
 
 .include "astragal.inc"
@@ -25,9 +31,10 @@ res:      .res 9            ; checksum residue, 65 bits, big-endian:
                             ; bit 64 is bit 0 of res+0
 top:      .res 1            ; top 5 bits of the residue, during cx_step
 value:    .res 1            ; value being fed in, during cx_step
-start:    .res 1            ; offset of the string in linebuf
+start:    .res 2            ; address where the string starts
 cases:    .res 1            ; bit 0: saw lowercase, bit 1: saw uppercase
 sizeidx:  .res 1            ; seed size index (see seed_sizes)
+enclen:   .res 1            ; seed length while encoding
 
 .rodata
 ; The 32 codex32 characters. A character's 5-bit value is its position here.
@@ -235,12 +242,15 @@ cx_add_checksum:
 
 ; ---- Encoding ---------------------------------------------------------------
 
-; cx_encode: build the codex32 secret for the current seed into cx_data,
-; using cx_thresh and cx_id, with the padding bits set to zero. The result
-; is the data part: header, payload and checksum, without "MS1".
-; In: seed, seedlen, cx_thresh, cx_id. Out: cx_data, cx_len.
-; Clobbers A, X, Y, buf, cx_pos, res.
+; cx_encode: write the codex32 secret for the A bytes in buf to text, as an
+; uppercase string starting "MS1". Uses cx_thresh and cx_id for the header,
+; and sets the padding bits to zero. Also leaves the data part (header,
+; payload and checksum, without "MS1") in cx_data and cx_len, so the user
+; interface can show the bits behind each character.
+; Clobbers A, X, Y, buf (zeroed after the seed), cx_pos, res.
 cx_encode:
+    sta enclen              ; number of bytes to encode
+    jsr buf_pad             ; zero buf after them: zero padding bits
     lda cx_thresh           ; header character 0: the threshold
     sta cx_data
     ldx #3                  ; header characters 1-4: the identifier,
@@ -251,8 +261,7 @@ cx_encode:
     bpl @id                 ; repeat until X goes below 0
     lda #CX_VS              ; header character 5: share index 's',
     sta cx_data+5           ; which marks the secret itself
-    jsr seed_to_buf         ; copy the seed into buf; the rest of buf is
-                            ; zero, which gives zero padding bits
+    lda enclen              ; A = seed length
     jsr seed_index          ; X = index of this seed size in the tables
     lda pay_len,x           ; A = payload length for this size
     clc
@@ -270,68 +279,27 @@ cx_encode:
     inx                     ; next position
     cpx cx_len              ; reached the end of the payload?
     bne @payload            ; no: next character
-    jmp cx_add_checksum     ; append the checksum; it returns for us
-
-; cx_print: print cx_data as an uppercase codex32 string, "MS1" first.
-; In: cx_data, cx_len. Clobbers A, X, Y.
-cx_print:
-    PRINT "MS1"             ; the prefix, which isn't stored in cx_data
+    jsr cx_add_checksum     ; append the checksum to cx_data
+    ; Write the string: "MS1", then each value as its character.
+    jsr out_start           ; start writing at the beginning of text
+    lda #'M'                ; the prefix, which isn't stored in cx_data
+    jsr out_putc
+    lda #'S'
+    jsr out_putc
+    lda #'1'
+    jsr out_putc
     ldx #0                  ; X = position in cx_data
-@loop:
+@char:
     cpx cx_len              ; past the last value?
-    bcs @done               ; yes: finished
+    bcs @end                ; yes: finished
     ldy cx_data,x           ; Y = the 5-bit value
     lda charset,y           ; A = its character
     jsr toupper             ; in upper case
-    jsr putc                ; print it (putc keeps X)
+    jsr out_putc            ; write it
     inx                     ; next value
-    bra @loop
-@done:
-    rts
-
-; cx_detail: print each payload character of cx_data with its 5 bits, four
-; per line, so the payload can be checked against the binary by hand. The
-; header and checksum are not printed.
-; In: cx_data, cx_len. Clobbers A, X, Y, cx_pos, val.
-cx_detail:
-    lda #CX_HDR_LEN         ; start at the first payload character,
-    sta cx_pos              ; just after the 6 header characters
-@item:
-    lda cx_len              ; A = cx_len - 13, the position just past
-    sec                     ; the payload (where the checksum starts)
-    sbc #CX_CHK_LEN
-    cmp cx_pos              ; reached it?
-    beq @end                ; yes: finished
-    PRINT "  "              ; indent
-    ldx cx_pos              ; X = position of this character
-    ldy cx_data,x           ; Y = its 5-bit value
-    lda charset,y           ; A = the character
-    jsr toupper             ; in upper case
-    jsr putc                ; print it
-    jsr space               ; then a space
-    ldx cx_pos              ; X = position again (PRINT and space don't
-    lda cx_data,x           ; promise to keep it); A = the 5-bit value
-    sta val                 ; val = the value, as a 16-bit number
-    stz val+1               ; whose high byte is 0
-    lda #5                  ; print its low 5 bits in binary
-    jsr print_bits
-    inc cx_pos              ; next character
-    lda cx_pos              ; A = number printed so far,
-    sec                     ; cx_pos - 6
-    sbc #CX_HDR_LEN
-    and #3                  ; a multiple of 4?
-    bne @item               ; no: carry on along this line
-    jsr newline             ; yes: four on this line, start a new one
-    bra @item
+    bra @char
 @end:
-    lda cx_pos              ; A = number printed, cx_pos - 6
-    sec
-    sbc #CX_HDR_LEN
-    and #3                  ; a multiple of 4?
-    beq @done               ; yes: the last line already ended
-    jsr newline             ; no: end the last, partly filled line
-@done:
-    rts
+    jmp out_end             ; end the text; out_end returns for us
 
 ; ---- Decoding ---------------------------------------------------------------
 
@@ -353,18 +321,20 @@ cx_charval:
     clc                     ; C=0, found
     rts
 
-; cx_decode: parse and check the codex32 string in linebuf at offset Y.
+; cx_decode: decode the codex32 secret in the string at A/X into buf.
 ; On success returns C=0 with the seed in buf and its length in A, and sets
-; cx_thresh, cx_id and have_id. Otherwise prints why and returns C=1.
+; cx_thresh, cx_id and have_id. On failure returns C=1 and an error code
+; (E_CX_*) in A; for E_CX_SHARE, X holds the share index character.
 ; Nonzero padding bits are accepted, as BIP-93 allows; they land in buf
 ; just past the end of the seed and are not used. Clobbers X, Y.
 cx_decode:
+    jsr in_start            ; start reading the string
     jsr cx_scan             ; find the string, check its case and length
-    bcs @fail               ; error (already printed)
+    bcs @fail               ; error: code in A
     jsr cx_read             ; check "MS1", fill cx_data
-    bcs @fail               ; error (already printed)
+    bcs @fail               ; error: code in A
     jsr cx_check            ; check the header and the checksum
-    bcs @fail               ; error (already printed)
+    bcs @fail               ; error: code in A (and X)
     ; It is a valid secret. Keep the header, unpack the payload into buf.
     lda cx_data             ; header character 0: the threshold
     sta cx_thresh
@@ -399,19 +369,22 @@ cx_decode:
 @fail:
     rts
 
-; cx_scan: find the codex32 string in linebuf at offset Y, check its case
-; and length, and set start and sizeidx. The string must be the only thing
-; left on the line. C=1 on error, after printing why.
+; cx_scan: find the codex32 string at inptr, check its case and length, and
+; set start and sizeidx. The string must be the only thing left in the
+; text. C=1 and an error code in A on failure. Clobbers A, X.
 ; Checking the length here also guarantees that cx_read can't write past
-; the end of cx_data. Clobbers A, X, Y.
+; the end of cx_data, however long the text is.
 cx_scan:
-    jsr skip_spaces         ; skip any spaces before the string
-    sty start               ; remember where it starts
+    jsr in_skip_spaces      ; skip any spaces before the string
+    lda inptr               ; remember where it starts
+    sta start
+    lda inptr+1
+    sta start+1
     stz cases               ; no letters seen yet
     ldx #0                  ; X = length of the string so far
 @measure:
-    lda linebuf,y           ; A = next character
-    beq @measured           ; end of line: the string has ended
+    jsr in_get              ; A = next character
+    beq @measured           ; NUL: the string has ended
     cmp #' '                ; a space?
     beq @measured           ; yes: the string has ended
     cmp #'a'                ; below 'a'?
@@ -430,12 +403,12 @@ cx_scan:
     ora cases               ; record which case was seen
     sta cases
 @counted:
-    iny                     ; next character
     inx                     ; one more in the length
-    bra @measure
+    bne @measure            ; 256 or more wraps X to 0: far too long
+    bra @badlen
 @measured:
-    jsr skip_spaces         ; skip spaces after the string
-    bne @trailing           ; anything else left on the line is an error
+    jsr in_skip_spaces      ; skip spaces after the string
+    bne @trailing           ; anything else left is an error
     lda cases               ; both bits set means both cases were seen,
     cmp #3                  ; which BIP-93 forbids
     beq @mixed
@@ -446,45 +419,45 @@ cx_scan:
     beq @found              ; yes
     dex                     ; no: try the size before
     bpl @length             ; until X goes below 0
-    FAIL "ERR length must be 48, 54, 61, 67 or 74"
+@badlen:
+    FAIL E_CX_LENGTH
 @found:
     stx sizeidx             ; remember the seed size
     clc                     ; C=0, success
     rts
 @trailing:
-    FAIL "ERR unexpected text after string"
+    FAIL E_CX_TRAILING
 @mixed:
-    FAIL "ERR mixed upper and lower case"
+    FAIL E_CX_MIXED
 
 ; cx_read: check the "MS1" prefix and threshold digit of the string at start,
 ; and convert its data part (everything after "MS1") into cx_data and
-; cx_len. C=1 on error, after printing why. Clobbers A, X, Y.
+; cx_len. C=1 and an error code in A on failure. Clobbers A, X.
 cx_read:
-    ldy start               ; Y = start of the string
-    lda linebuf,y           ; first character must be 'm' or 'M'
+    lda start               ; read from the start of the string again
+    ldx start+1
+    jsr in_start
+    jsr in_get              ; first character must be 'm' or 'M'
     jsr tolower
     cmp #'m'
     bne @hrp                ; it isn't
-    iny                     ; second must be 's' or 'S'
-    lda linebuf,y
+    jsr in_get              ; second must be 's' or 'S'
     jsr tolower
     cmp #'s'
     bne @hrp                ; it isn't
-    iny                     ; third must be the separator '1'
-    lda linebuf,y
+    jsr in_get              ; third must be the separator '1'
     cmp #'1'
     bne @hrp                ; it isn't
-    iny                     ; Y = start of the data part
-    ; The threshold must be a digit.
-    lda linebuf,y           ; A = the threshold character
+    ; The threshold, the first character of the data part, must be a digit.
+    jsr in_peek             ; A = the threshold character
     cmp #'0'                ; below '0'?
     bcc @thresh             ; yes: not a digit
     cmp #'9'+1              ; above '9'?
     bcs @thresh             ; yes: not a digit
     stz cx_len              ; cx_data is empty so far
 @convert:
-    lda linebuf,y           ; A = next character
-    beq @done               ; end of line: finished
+    jsr in_get              ; A = next character
+    beq @done               ; NUL: finished
     cmp #' '                ; a space?
     beq @done               ; yes: finished
     jsr cx_charval          ; A = its 5-bit value
@@ -492,21 +465,20 @@ cx_read:
     ldx cx_len              ; X = next free position in cx_data
     sta cx_data,x           ; store the value
     inc cx_len              ; one more value
-    iny                     ; next character
     bra @convert
 @done:
     clc                     ; C=0, success
     rts
 @hrp:
-    FAIL "ERR must start with MS1"
+    FAIL E_CX_HRP
 @thresh:
-    FAIL "ERR threshold must be a digit"
+    FAIL E_CX_THRESH
 @badchar:
-    FAIL "ERR invalid character"
+    FAIL E_CX_CHAR
 
 ; cx_check: check the header rules and checksum of cx_data, and that it is
-; the secret rather than a share. C=1 on error, after printing why.
-; Clobbers A, X, Y.
+; the secret rather than a share. C=1 and an error code in A on failure;
+; for E_CX_SHARE, X holds the share index character. Clobbers A, X, Y.
 cx_check:
     ; Threshold 0 is only allowed on the secret.
     lda cx_data             ; A = the threshold
@@ -524,39 +496,38 @@ cx_check:
     clc                     ; yes: C=0, success
     rts
 @thresh0:
-    FAIL "ERR threshold 0 requires share index S"
+    FAIL E_CX_THRESH0
 @badsum:
-    FAIL "ERR checksum invalid"
+    FAIL E_CX_SUM
 @share:
     ; The share's checksum is valid, but its payload isn't the seed.
-    PRINT "checksum valid; share "
-    ldx cx_data+5           ; X = the share index
+    ldx cx_data+5           ; X = the share index value
     lda charset,x           ; A = its character
     jsr toupper             ; in upper case
-    jsr putc                ; print it
-    FAIL " is not the secret"
+    tax                     ; X = the character, as the detail
+    FAIL E_CX_SHARE
 
-; cx_parse_id: set the identifier from the 4 characters in linebuf at
-; offset Y. Returns C=0 on success, otherwise prints why and returns C=1.
-; The characters are collected in cx_data first, so cx_id only changes if
-; all 4 are valid. This overwrites cx_data, which is rebuilt by cx_encode
-; whenever it's next needed. Clobbers A, X, Y, cx_pos.
+; cx_parse_id: set the identifier from the 4 characters in the string at
+; A/X. Spaces before and after are ignored. Returns C=0 on success, or C=1
+; and E_CX_ID in A. The characters are collected in cx_data first, so cx_id
+; only changes if all 4 are valid. This overwrites cx_data, which cx_encode
+; rebuilds whenever it's next needed. Clobbers A, X, cx_pos.
 cx_parse_id:
-    jsr skip_spaces         ; skip spaces before the identifier
+    jsr in_start            ; start reading the string
+    jsr in_skip_spaces      ; skip spaces before the identifier
     stz cx_pos              ; cx_pos = characters read so far
 @loop:
-    lda linebuf,y           ; A = next character
+    jsr in_get              ; A = next character
     jsr cx_charval          ; A = its 5-bit value
-    bcs @bad                ; not a codex32 character (or end of line)
+    bcs @bad                ; not a codex32 character (or the NUL)
     ldx cx_pos              ; X = where it goes
     sta cx_data,x           ; keep it for now
-    iny                     ; next character
     inc cx_pos              ; one more read
     lda cx_pos
     cmp #4                  ; all 4 read?
     bne @loop               ; no: next one
-    jsr skip_spaces         ; skip spaces after the identifier
-    bne @bad                ; anything else left on the line is an error
+    jsr in_skip_spaces      ; skip spaces after the identifier
+    bne @bad                ; anything else left is an error
     ldx #3                  ; all valid: copy the 4 values into cx_id,
 @copy:                      ; last first
     lda cx_data,x           ; A = character X
@@ -568,4 +539,4 @@ cx_parse_id:
     clc                     ; C=0, success
     rts
 @bad:
-    FAIL "ERR identifier must be 4 codex32 characters"
+    FAIL E_CX_ID

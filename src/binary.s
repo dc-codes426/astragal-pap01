@@ -1,25 +1,33 @@
 ; binary.s -- the seed as binary digits.
 ;
-; Each binary digit is one bit of the seed, written into buf with bits_put
-; and read back out with print_bits (see bits.s and console.s).
+; Each binary digit is one bit of the seed, most significant bit of each
+; byte first.
+;
+; Core module: the two routines below convert between text and bytes, and
+; never print. See astragal.inc for the conventions. Collecting 256 digits
+; over several input lines is the user interface's job (read_binary in
+; ui.s); bin_decode gets them as one string.
 
 .include "astragal.inc"
 
+.bss
+enclen:  .res 1             ; number of bytes being encoded
+curbyte: .res 1             ; byte being encoded, shifted as its bits go out
+
 .code
 
-; bin_parse: parse binary digits from linebuf, starting at offset Y, into
-; buf. Spaces are ignored. 256 digits don't fit on one line, so this keeps
-; reading lines until it gets an empty one or has 256 digits. On success
-; returns C=0 and the byte count (16, 20, 24, 28 or 32) in A. Returns C=1 on
-; a bad digit or length.
-bin_parse:
+; bin_decode: decode the binary digits in the string at A/X into buf. Spaces
+; are ignored. On success returns C=0 and the byte count (16, 20, 24, 28 or
+; 32) in A. On a bad digit or the wrong number of digits returns C=1 and
+; E_BIN in A. Clobbers X.
+bin_decode:
+    jsr in_start            ; start reading the string
     lda #<buf               ; start writing bits at the
     ldx #>buf               ; beginning of buf
     jsr bits_start
 @next:
-    lda linebuf,y           ; A = next character
-    beq @more               ; 0: end of this line
-    iny                     ; step past it
+    jsr in_get              ; A = next character
+    beq @end                ; NUL: end of the string
     cmp #' '                ; a space?
     beq @next               ; yes: skip it
     cmp #'0'                ; a '0'?
@@ -35,15 +43,6 @@ bin_parse:
     lda #1                  ; write 1 bit
     jsr bits_put
     bra @next
-@more:
-    lda byteidx             ; A = bytes filled so far
-    cmp #SEED_MAX           ; all 32?
-    beq @end                ; 256 digits is the most there can be
-    PRINT "bits> "          ; prompt for another line
-    jsr readline            ; read it into linebuf
-    beq @end                ; an empty line ends the input
-    ldy #0                  ; start at its first character
-    bra @next
 @end:
     lda bitmask             ; back at the leftmost bit of a byte?
     cmp #$80                ; whole number of bytes
@@ -57,33 +56,28 @@ bin_parse:
     clc                     ; success; A = byte count
     rts
 @bad:
-    sec                     ; failure
-    rts
+    FAIL E_BIN
 
-; bin_print: print the seed in binary, 4 bytes per line. Lines after the
-; first are indented 8 spaces. Clobbers A, X, Y.
-bin_print:
+; bin_encode: write the A bytes in buf to text as binary digits, 8 per byte,
+; with no spaces. Clobbers A, X, Y.
+bin_encode:
+    sta enclen              ; number of bytes to encode
+    jsr out_start           ; start writing at the beginning of text
     ldx #0                  ; X = byte position
-@loop:
-    cpx seedlen             ; printed every byte?
-    bcs @done               ; yes: finished
-    txa                     ; A = byte position
-    beq @byte               ; the first byte: nothing before it
-    and #3                  ; the start of a group of 4?
-    bne @space              ; no: just a space
-    jsr newline             ; yes: start a new line, indented to
-    PRINT "        "        ; line up under the first
-    bra @byte
-@space:
-    jsr space               ; a space between bytes
 @byte:
-    lda seed,x              ; val = this byte
-    sta val
-    phx                     ; save X; print_bits uses it
-    lda #8                  ; print all 8 bits
-    jsr print_bits
-    plx                     ; restore X
+    cpx enclen              ; encoded every byte?
+    bcs @done               ; yes: finished
+    lda buf,x               ; curbyte = this byte
+    sta curbyte
+    ldy #8                  ; Y = bits left in it
+@bit:
+    asl curbyte             ; carry = the next bit, leftmost first
+    lda #'0'                ; A = '0'...
+    adc #0                  ; ...plus carry: '0' or '1'
+    jsr out_putc            ; write it
+    dey                     ; one fewer bit left
+    bne @bit                ; repeat until all 8 are written
     inx                     ; next byte
-    bra @loop
+    bra @byte
 @done:
-    rts
+    jmp out_end             ; end the text; out_end returns for us

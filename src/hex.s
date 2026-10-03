@@ -2,23 +2,28 @@
 ;
 ; Each hex digit stands for 4 bits (a "nibble"), so two digits make a byte:
 ; the first digit is the byte's high 4 bits, the second its low 4 bits.
+;
+; Core module: the two routines below convert between text and bytes, and
+; never print. See astragal.inc for the conventions.
 
 .include "astragal.inc"
 
 .bss
 nibbles: .res 1             ; hex digits read so far
+enclen:  .res 1             ; number of bytes being encoded
 
 .code
 
-; hex_parse: parse hex digits from linebuf, starting at offset Y, into buf.
-; Spaces are ignored. On success returns C=0 and the byte count (16, 20, 24,
-; 28 or 32) in A. Returns C=1 on a bad digit or length.
-hex_parse:
+; hex_decode: decode the hex digits in the string at A/X into buf. Spaces
+; are ignored, and digits may be in either case. On success returns C=0 and
+; the byte count (16, 20, 24, 28 or 32) in A. On a bad digit or the wrong
+; number of digits returns C=1 and E_HEX in A. Clobbers X, Y.
+hex_decode:
+    jsr in_start            ; start reading the string
     stz nibbles             ; no digits yet
 @next:
-    lda linebuf,y           ; A = next character
-    beq @end                ; 0: end of the line
-    iny                     ; step past it
+    jsr in_get              ; A = next character
+    beq @end                ; NUL: end of the string
     cmp #' '                ; a space?
     beq @next               ; yes: skip it
     jsr hexval              ; A = the digit's value, 0-15
@@ -55,8 +60,7 @@ hex_parse:
     clc                     ; success
     rts
 @bad:
-    sec                     ; failure
-    rts
+    FAIL E_HEX
 
 ; hexval: convert the hex digit in A to its value. C=1 if not a hex digit.
 ; Accepts 0-9, a-f and A-F.
@@ -81,21 +85,34 @@ hexval:
     sec                     ; failure
     rts
 
-; hex_print: print the seed in hex, in groups of 4 bytes. Clobbers A, X.
-hex_print:
+; hex_encode: write the A bytes in buf to text as lowercase hex digits, two
+; per byte, with no spaces. Clobbers A, X.
+hex_encode:
+    sta enclen              ; number of bytes to encode
+    jsr out_start           ; start writing at the beginning of text
     ldx #0                  ; X = byte position
 @loop:
-    cpx seedlen             ; printed every byte?
+    cpx enclen              ; encoded every byte?
     bcs @done               ; yes: finished
-    txa                     ; A = byte position
-    beq @digits             ; the first byte: no space before it
-    and #3                  ; the start of a group of 4?
-    bne @digits             ; no: no space
-    jsr space               ; yes: a space between groups
-@digits:
-    lda seed,x              ; A = this byte
-    jsr print_hex8          ; print it as two hex digits
+    lda buf,x               ; A = this byte
+    lsr a                   ; move the high 4 bits
+    lsr a                   ; down into the low 4 bits
+    lsr a
+    lsr a                   ; A = high digit, 0-15
+    jsr @digit              ; write it
+    lda buf,x               ; A = the byte again
+    and #$0F                ; A = low digit, 0-15
+    jsr @digit              ; write it
     inx                     ; next byte
     bra @loop
 @done:
-    rts
+    jmp out_end             ; end the text; out_end returns for us
+
+; @digit: write A (0-15) to text as one hex digit. Preserves X.
+@digit:
+    cmp #10                 ; 0-9 or 10-15? (C=0 if under 10)
+    bcc @num                ; 0-9: just add '0'
+    adc #'a'-'0'-10-1       ; carry is set, so this adds 'a'-'0'-10
+@num:
+    adc #'0'                ; carry is clear here; A = the ASCII digit
+    jmp out_putc            ; write it; out_putc returns for us

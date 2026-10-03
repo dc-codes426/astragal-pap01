@@ -2,8 +2,8 @@
 ;
 ; The zero page is the first 256 bytes of RAM ($0000-$00FF). The CPU reaches
 ; it with shorter, faster instructions, and only zero-page variables can be
-; used as pointers (the (ptr),y addressing mode). So the pointers, and the
-; variables used in the tightest loops, live here.
+; used as pointers (the (ptr) and (ptr),y addressing modes). So the pointers,
+; and the variables used in the tightest loops, live here.
 ;
 ; Like all of RAM, these are zeroed on reset (see main.s).
 
@@ -18,3 +18,5 @@ tmp:     .res 1     ; scratch; never preserved across a call
 strptr:  .res 2     ; console.s: string being printed; main.s: wipe pointer
 wptr:    .res 2     ; bip39.s: pointer into the word list
 widx:    .res 2     ; bip39.s: word index, 0-2047
+inptr:   .res 2     ; text.s: next character of the text being read
+outptr:  .res 2     ; text.s: where the next character of output goes

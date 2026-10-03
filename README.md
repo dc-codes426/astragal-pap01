@@ -59,23 +59,37 @@ Requires `ca65` and `ld65` (Debian: `apt install cc65`), and Python 3 with
 
 ## Layout
 
-| File                    | Contents                                          |
-|-------------------------|---------------------------------------------------|
-| `src/astragal.inc`      | Shared constants, symbol declarations, macros     |
-| `src/main.s`            | Reset, RAM wipe, command loop                     |
-| `src/hal.s`             | Character I/O (hardware-specific)                 |
-| `src/console.s`         | Printing, line input                              |
-| `src/bits.s`            | Reading and writing bit fields                    |
-| `src/hex.s`             | Hex encoding                                      |
-| `src/binary.s`          | Binary encoding                                   |
-| `src/codex32.s`         | BIP-93 checksum, encoding, decoding               |
-| `src/bip39.s`           | BIP-39 encoding, decoding, word lookup            |
-| `src/sha256.s`          | SHA-256 of one block (for the BIP-39 checksum)    |
-| `src/state.s`, `zp.s`   | Seed and shared variables                         |
-| `tools/gen_wordlist.py` | Builds the word list from `data/`, checking its SHA-256 |
-| `test/emu.py`           | Emulator harness (py65), and interactive runner   |
-| `test/reference.py`     | BIP-93 reference code and a BIP-39 reference      |
-| `test/test_firmware.py` | Tests against BIP-93/BIP-39 vectors and hashlib   |
+The firmware has two layers. The **core** converts between bytes and text
+and never prints or reads input. The **user interface** reads commands,
+calls the core, and shows the results and errors. A test checks that no
+core file refers to printing or input.
+
+Each encoding file in the core has two public routines: `*_decode` (text to
+bytes in `buf`) and `*_encode` (bytes in `buf` to text, in the standard's
+own form). Decoders report problems as error codes; the user interface
+turns them into messages. The conventions are at the top of
+`src/astragal.inc`.
+
+| File                    | Layer | Contents                                  |
+|-------------------------|-------|-------------------------------------------|
+| `src/astragal.inc`      |       | Conventions, constants, error codes, symbol declarations, macros |
+| `src/hex.s`             | Core  | Hex: `hex_decode`, `hex_encode`           |
+| `src/binary.s`          | Core  | Binary: `bin_decode`, `bin_encode`        |
+| `src/codex32.s`         | Core  | BIP-93: `cx_decode`, `cx_encode`, `cx_parse_id`, and the checksum |
+| `src/bip39.s`           | Core  | BIP-39: `bip39_decode`, `bip39_encode`, and word lookup |
+| `src/bits.s`            | Core  | Reading and writing bit fields            |
+| `src/sha256.s`          | Core  | SHA-256 of one block (for the BIP-39 checksum) |
+| `src/text.s`            | Core  | Reading input text and writing output text |
+| `src/state.s`, `zp.s`   | Core  | Seed, working buffers and shared variables |
+| `src/main.s`            | UI    | Reset, RAM wipe, command loop, commands   |
+| `src/ui.s`              | UI    | Display formats, error messages, multi-line binary input |
+| `src/console.s`         | UI    | Printing, line input                      |
+| `src/hal.s`             | UI    | Character I/O (hardware-specific)         |
+| `tools/gen_wordlist.py` |       | Builds the word list from `data/`, checking its SHA-256 |
+| `test/emu.py`           |       | Emulator harness (py65), and interactive runner |
+| `test/reference.py`     |       | BIP-93 reference code and a BIP-39 reference |
+| `test/test_firmware.py` |       | End-to-end tests through the command line |
+| `test/test_core.py`     |       | Tests of each core routine called directly, and of the layer rule |
 
 ## Design decisions
 

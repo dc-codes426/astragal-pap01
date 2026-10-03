@@ -2,8 +2,8 @@
 ;
 ; Execution starts here. On power-up or reset the CPU reads the RESET vector
 ; and jumps to `reset`, which wipes all of RAM and then runs the command
-; loop forever. Each command is a short routine that calls into the other
-; modules to do the actual work.
+; loop forever. Each command is a short routine that calls the core to do
+; the conversion, then ui.s to show the result or the error.
 
 .include "astragal.inc"
 
@@ -86,7 +86,6 @@ main_loop:
     txa                     ; A = position of the matching letter
     asl a                   ; times 2, since each address is 2 bytes
     tax                     ; X = offset of its address in cmd_addrs
-    ldy #1                  ; arguments start after the command letter
     jsr @jump               ; call the command; its rts returns here
     bra main_loop           ; then prompt for the next command
 @jump:
@@ -97,58 +96,71 @@ main_loop:
     bra main_loop           ; prompt again
 
 ; ---- Commands ---------------------------------------------------------------
-; Each is called with Y at the start of its arguments in linebuf.
-; The decoders return with carry clear (C=0) on success and carry set (C=1)
-; on failure. On success the decoded seed is in buf and its length in A.
+; Each command's arguments start at linebuf+1, just after the command letter.
+; The core's decoders return with carry clear (C=0) on success, with the
+; bytes in buf and their count in A; or with carry set (C=1) and an error
+; code in A, which show_error turns into a message.
+
+; ARGS: A/X = the address of the command's arguments, for a decoder.
+.macro ARGS
+    lda #<(linebuf+1)
+    ldx #>(linebuf+1)
+.endmacro
 
 ; cmd_hex: h <hex>. Enter the seed as hex digits.
 cmd_hex:
-    jsr hex_parse           ; decode the hex into buf
-    bcs @bad                ; carry set: bad digit or wrong length
+    ARGS                    ; A/X = the hex digits
+    jsr hex_decode          ; decode them into buf
+    bcs @bad                ; carry set: error code in A
     jsr buf_to_seed         ; make buf the new seed (length in A)
     lda #CX_V0              ; hex carries no threshold, so reset it
     sta cx_thresh           ; to '0' (an unshared secret)
     jmp cmd_show            ; show the new seed; cmd_show returns for us
 @bad:
-    PRINT "ERR need 32, 40, 48, 56 or 64 hex digits"
-    jmp newline             ; end the line; newline returns for us
+    jmp show_error          ; say why; show_error returns for us
 
-; cmd_binary: b <bits>. Enter the seed as binary digits.
+; cmd_binary: b <bits>. Enter the seed as binary digits, over as many lines
+; as needed.
 cmd_binary:
-    jsr bin_parse           ; decode the bits into buf
-    bcs @bad                ; carry set: bad digit or wrong length
+    jsr read_binary         ; collect the digits into text
+    lda #<text              ; A/X = the digits
+    ldx #>text
+    jsr bin_decode          ; decode them into buf
+    bcs @bad                ; carry set: error code in A
     jsr buf_to_seed         ; make buf the new seed (length in A)
     lda #CX_V0              ; binary carries no threshold, so reset it
     sta cx_thresh           ; to '0' (an unshared secret)
     jmp cmd_show            ; show the new seed
 @bad:
-    PRINT "ERR need 128, 160, 192, 224 or 256 binary digits"
-    jmp newline             ; end the line
+    jmp show_error          ; say why
 
 ; cmd_codex32: c <codex32>. Enter the seed as a codex32 secret.
 cmd_codex32:
+    ARGS                    ; A/X = the codex32 string
     jsr cx_decode           ; check and decode; also sets threshold and id
-    bcs @done               ; carry set: cx_decode already printed why
+    bcs @bad                ; carry set: error code in A (and X)
     jsr buf_to_seed         ; make buf the new seed (length in A)
     jmp cmd_show            ; show the new seed
-@done:
-    rts
+@bad:
+    jmp show_error          ; say why
 
 ; cmd_words: w <words>. Enter the seed as a BIP-39 mnemonic.
 cmd_words:
+    ARGS                    ; A/X = the words
     jsr bip39_decode        ; look up the words and check the checksum
-    bcs @done               ; carry set: bip39_decode already printed why
+    bcs @bad                ; carry set: error code in A (and X)
     jsr buf_to_seed         ; make buf the new seed (length in A)
     lda #CX_V0              ; a mnemonic carries no threshold, so reset
     sta cx_thresh           ; it to '0' (an unshared secret)
     jmp cmd_show            ; show the new seed
-@done:
-    rts
+@bad:
+    jmp show_error          ; say why
 
 ; cmd_id: i <id>. Set the 4-character codex32 identifier.
 cmd_id:
-    jsr cx_parse_id         ; read and store the identifier
-    bcs @done               ; carry set: cx_parse_id already printed why
+    ARGS                    ; A/X = the identifier
+    jsr cx_parse_id         ; check and store it
+    bcs @bad                ; carry set: error code in A
     PRINT "identifier set"
     jsr newline             ; end the line
     lda seedlen             ; is a seed loaded?
@@ -156,8 +168,11 @@ cmd_id:
     jmp cmd_show            ; yes: show it with the new identifier
 @done:
     rts
+@bad:
+    jmp show_error          ; say why
 
-; cmd_show: s. Show the seed in every encoding.
+; cmd_show: s. Show the seed in every encoding. Each encoding starts from a
+; fresh copy of the seed in buf, since an encoder may change buf.
 cmd_show:
     lda seedlen             ; is a seed loaded?
     bne @show               ; yes: show it
@@ -170,24 +185,31 @@ cmd_show:
     PRINT " bytes"
     jsr newline             ; end the line
     PRINT "hex     "
-    jsr hex_print           ; the seed as hex digits
+    jsr seed_in_buf         ; buf = the seed, A = its length
+    jsr hex_encode          ; text = the seed as hex
+    jsr show_hex            ; print it in groups
     jsr newline             ; end the line
     PRINT "bin     "
-    jsr bin_print           ; the seed as binary digits
+    jsr seed_in_buf         ; buf = the seed, A = its length
+    jsr bin_encode          ; text = the seed in binary
+    jsr show_bin            ; print it as bytes, 4 to a line
     jsr newline             ; end the line
     PRINT "codex32 "
     lda have_id             ; has an identifier been set?
-    bne @codex32            ; yes: print the codex32 secret
+    bne @codex32            ; yes: show the codex32 secret
     PRINT "(set an identifier: i XXXX)"
     bra @bip39              ; skip codex32
 @codex32:
-    jsr cx_encode           ; build the codex32 secret from the seed
-    jsr cx_print            ; print it
+    jsr seed_in_buf         ; buf = the seed, A = its length
+    jsr cx_encode           ; text = the codex32 secret
+    jsr show_text           ; print it as it is
 @bip39:
     jsr newline             ; end the line
     PRINT "bip39"
     jsr newline             ; end the line
-    jmp bip39_show          ; print the words; bip39_show returns for us
+    jsr seed_in_buf         ; buf = the seed, A = its length
+    jsr bip39_encode        ; text = the mnemonic
+    jmp show_bip39          ; print one word per line; returns for us
 
 ; cmd_detail: d. Show the codex32 payload, 5 bits per character.
 cmd_detail:
@@ -198,8 +220,16 @@ cmd_detail:
 @show:
     PRINT "codex32 payload, 5 bits per character:"
     jsr newline             ; end the line
-    jsr cx_encode           ; build the codex32 secret from the seed
-    jmp cx_detail           ; print each character with its bits
+    jsr seed_in_buf         ; buf = the seed, A = its length
+    jsr cx_encode           ; build the codex32 secret
+    jmp show_detail         ; print each character with its bits
+
+; seed_in_buf: copy the seed into buf, ready for an encoder, and return its
+; length in A. Clobbers X.
+seed_in_buf:
+    jsr seed_to_buf         ; buf = the seed, the rest zeroed
+    lda seedlen             ; A = its length
+    rts
 
 ; cmd_wipe: x. Wipe memory and restart, exactly as a power-on reset does.
 cmd_wipe:

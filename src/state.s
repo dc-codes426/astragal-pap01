@@ -3,10 +3,13 @@
 ; All of this lives in SRAM and is wiped on reset (see main.s).
 ;
 ; There are two copies of the seed's bytes. `seed` holds the current seed.
-; `buf` is a working buffer: decoders write their result into buf, and only
-; if decoding succeeds is it copied into seed (buf_to_seed). Encoders that
-; need extra room, for a checksum or padding, copy seed into buf first
+; `buf` is the working buffer that every encoding reads from and writes to:
+; a decoder writes its result into buf, and only if decoding succeeds is it
+; copied into seed (buf_to_seed). Before encoding, seed is copied into buf
 ; (seed_to_buf).
+;
+; `text` holds the encoders' output, and the binary digits the user
+; interface collects over several lines.
 
 .include "astragal.inc"
 
@@ -14,8 +17,7 @@
 seed:      .res SEED_MAX    ; the current seed
 seedlen:   .res 1           ; its length in bytes; 0 when no seed is loaded
 buf:       .res BUF_SIZE    ; working buffer for encoders and decoders
-linebuf:   .res LINE_MAX+1  ; the last input line, NUL-terminated
-linelen:   .res 1           ; its length in characters
+text:      .res TEXT_MAX+1  ; encoded text, NUL-terminated
 cx_thresh: .res 1           ; codex32 threshold, as a character value
 cx_id:     .res 4           ; codex32 identifier, as character values
 have_id:   .res 1           ; nonzero once cx_id has been set
@@ -33,17 +35,24 @@ seed_to_buf:
     ldx #0                  ; X = byte position
 @copy:
     cpx seedlen             ; copied the whole seed?
-    bcs @zero               ; yes: zero the rest
+    bcs @pad                ; yes: zero the rest
     lda seed,x              ; copy one byte
     sta buf,x
     inx                     ; next byte
     bra @copy
-@zero:
+@pad:
+    txa                     ; A = seedlen, where the zeros start
+    jmp buf_pad             ; zero the rest; buf_pad returns for us
+
+; buf_pad: zero buf from offset A to the end. Clobbers A, X.
+buf_pad:
+    tax                     ; X = byte position
+@loop:
     cpx #BUF_SIZE           ; reached the end of buf?
     bcs @done               ; yes: finished
     stz buf,x               ; zero one byte
     inx                     ; next byte
-    bra @zero
+    bra @loop
 @done:
     rts
 
@@ -68,10 +77,10 @@ buf_to_seed:
 @done:
     rts
 
-; seed_index: X = position of seedlen in seed_sizes (0-4). Clobbers A.
-; The sizes go up in steps of 4 from 16, so the position is (seedlen-16)/4.
+; seed_index: X = position of the seed length A in seed_sizes (0-4).
+; A must be one of the supported sizes. Clobbers A.
+; The sizes go up in steps of 4 from 16, so the position is (A-16)/4.
 seed_index:
-    lda seedlen             ; A = seed length: 16, 20, 24, 28 or 32
     sec                     ; set carry for a plain subtraction
     sbc #SEED_MIN           ; A = 0, 4, 8, 12 or 16
     lsr a                   ; divide by 2

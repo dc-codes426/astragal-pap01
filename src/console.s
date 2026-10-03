@@ -1,11 +1,15 @@
-; console.s -- text output, line input and character helpers.
+; console.s -- printing and line input, for the user interface.
 ;
 ; Everything here is built on two routines in hal.s: io_putc sends one
 ; character and io_getc waits for one. Nothing in this file touches the
-; hardware directly, so it stays the same when the display and keypad
-; replace the serial console.
+; hardware directly. The core never calls anything here; only main.s and
+; ui.s do.
 
 .include "astragal.inc"
+
+.bss
+linebuf:   .res LINE_MAX+1  ; the last input line, NUL-terminated
+linelen:   .res 1           ; its length in characters
 
 .code
 
@@ -51,33 +55,27 @@ print_inline:
     pha                     ; ...then low byte, as JSR does
     rts                     ; return to the byte after the NUL
 
+; print_str: print the NUL-terminated string (under 255 characters) at
+; A (low) / X (high). Clobbers A, Y and strptr.
+print_str:
+    sta strptr              ; strptr = the string's address
+    stx strptr+1
+    ldy #0                  ; Y = position in the string
+@loop:
+    lda (strptr),y          ; A = next character
+    beq @done               ; 0: end of the string
+    jsr putc                ; print it
+    iny                     ; next position
+    bra @loop
+@done:
+    rts
+
 ; newline, space: print a line feed or a space. Clobber A.
 newline:
     lda #$0A                ; A = line feed
     jmp putc                ; print it; putc returns for us
 space:
     lda #' '                ; A = space
-    jmp putc                ; print it; putc returns for us
-
-; print_hex8: print A as two lowercase hex digits. Clobbers A.
-; Preserves X, Y.
-print_hex8:
-    pha                     ; keep the byte for the low digit
-    lsr a                   ; move the high 4 bits
-    lsr a                   ; down into the low 4 bits
-    lsr a
-    lsr a                   ; A = high digit, 0-15
-    jsr @digit              ; print it
-    pla                     ; get the byte back
-    and #$0F                ; A = low digit, 0-15
-                            ; fall through to print it
-; @digit: print A (0-15) as one hex digit.
-@digit:
-    cmp #10                 ; 0-9 or 10-15? (C=0 if under 10)
-    bcc @num                ; 0-9: just add '0'
-    adc #'a'-'0'-10-1       ; carry is set, so this adds 'a'-'0'-10
-@num:
-    adc #'0'                ; carry is clear here; A = the ASCII digit
     jmp putc                ; print it; putc returns for us
 
 ; print_dec8: print A (0-99) as two decimal digits. Clobbers A, X.
@@ -158,37 +156,4 @@ readline:
     stx linelen             ; store its length
     jsr newline             ; move the terminal to a new line
     lda linelen             ; A = length; Z set if 0
-    rts
-
-; tolower, toupper: convert the letter in A. Other characters are unchanged.
-; In ASCII, upper and lower case differ only in bit 5 ($20).
-tolower:
-    cmp #'A'                ; below 'A'?
-    bcc @done               ; yes: not a capital, leave it
-    cmp #'Z'+1              ; above 'Z'?
-    bcs @done               ; yes: not a capital, leave it
-    ora #$20                ; set bit 5: 'A' becomes 'a'
-@done:
-    rts
-
-toupper:
-    cmp #'a'                ; below 'a'?
-    bcc @done               ; yes: not lowercase, leave it
-    cmp #'z'+1              ; above 'z'?
-    bcs @done               ; yes: not lowercase, leave it
-    and #$DF                ; clear bit 5: 'a' becomes 'A'
-@done:
-    rts
-
-; skip_spaces: advance Y past spaces in linebuf, starting at offset Y.
-; Returns with Y at the first character that isn't a space, that character
-; in A, and Z set if it is the NUL at the end of the line.
-skip_spaces:
-    dey                     ; step back one, since the loop steps forward first
-@loop:
-    iny                     ; next position
-    lda linebuf,y           ; A = character there
-    cmp #' '                ; a space?
-    beq @loop               ; yes: skip it
-    cmp #0                  ; set Z if it's the end of the line
     rts

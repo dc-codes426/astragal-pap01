@@ -18,6 +18,9 @@
 ; text. To find word N without counting through all the words before it,
 ; wl_index holds the address of every 32nd word (0, 32, 64 ... 2016): look
 ; up entry N / 32, then skip forward N % 32 words.
+;
+; Core module: bip39_decode and bip39_encode convert between text and
+; bytes, and never print. See astragal.inc for the conventions.
 
 .include "astragal.inc"
 
@@ -25,9 +28,11 @@
 tok:     .res 8             ; word being looked up, lowercase
 toklen:  .res 1             ; number of letters in tok
 nwords:  .res 1             ; words in the mnemonic
-wordnum: .res 1             ; 1-based position of the current word
-seedlen2: .res 1            ; seed length while decoding
+wordnum: .res 1             ; position of the current word, from 0
+enclen:  .res 1             ; seed length while encoding or decoding
 csmask:  .res 1             ; checksum bits in the last byte
+bip39_idx: .res 2*24        ; each word's index (0-2047), 2 bytes per
+                            ; word, low byte first; set by bip39_encode
 
 .rodata
 ; Per seed size (see seed_sizes): number of words.
@@ -35,70 +40,76 @@ word_counts: .byte 12, 15, 18, 21, 24
 
 .code
 
-; bip39_show: print the mnemonic for the seed, one word per line with its
-; number and its 11 bits. Clobbers A, X, Y, buf, val, widx, wptr and the
-; SHA-256 working memory.
-bip39_show:
-    jsr seed_to_buf         ; buf = the seed, rest of buf zeroed
-    lda seedlen             ; A = number of bytes to hash
-    jsr sha256_buf          ; sha_h = SHA-256 of the seed
-    ldx seedlen             ; X = offset just after the seed in buf
+; bip39_encode: write the mnemonic for the A bytes in buf to text, as
+; lowercase words separated by single spaces. Also leaves each word's index
+; in bip39_idx, so the user interface can show the bits behind each word.
+; Clobbers A, X, Y, buf (the checksum byte goes after the seed), val, widx,
+; wptr and the SHA-256 working memory.
+bip39_encode:
+    sta enclen              ; number of bytes to encode
+    jsr sha256_buf          ; sha_h = SHA-256 of the first A bytes of buf
+    ldx enclen              ; X = offset just after the seed in buf
     lda sha_h               ; checksum bits follow the seed
     sta buf,x               ; put the first hash byte there
+    lda enclen              ; A = seed length
     jsr seed_index          ; X = seed size index, 0-4
     lda word_counts,x       ; A = words for this size, 12-24
     sta nwords
     lda #<buf               ; start reading bits
     ldx #>buf               ; at the first bit
     jsr bits_start          ; of buf
-    lda #1                  ; the first word is number 1
-    sta wordnum
+    jsr out_start           ; start writing at the beginning of text
+    stz wordnum             ; the first word is number 0
 @word:
     lda #11                 ; read the next 11 bits
     jsr bits_get            ; into val: the word's index, 0-2047
-    lda val                 ; copy the index to widx,
-    sta widx                ; since print_bits will clobber val
+    lda wordnum             ; X = offset of this word's entry
+    asl a                   ; in bip39_idx (2 bytes per word)
+    tax
+    lda val                 ; keep the index in bip39_idx,
+    sta bip39_idx,x         ; and in widx for wl_word
+    sta widx
     lda val+1
+    sta bip39_idx+1,x
     sta widx+1
-    PRINT "  "              ; indent
-    lda wordnum             ; A = word number
-    jsr print_dec8          ; print it as two digits
-    jsr space
-    lda #11                 ; print the 11 bits of the index
-    jsr print_bits
-    jsr space
+    lda wordnum             ; the first word?
+    beq @first              ; yes: no space before it
+    lda #' '                ; no: a space between words
+    jsr out_putc
+@first:
     jsr wl_word             ; wptr = the word with index widx
-    jsr wl_print            ; print the word
-    jsr newline             ; end the line
+    jsr wl_out              ; write it to text
+    inc wordnum             ; one more word done
     lda wordnum             ; was that the last word?
     cmp nwords
-    beq @done               ; yes: finished
-    inc wordnum             ; no: on to the next word
-    bra @word
-@done:
-    rts
+    bne @word               ; no: on to the next word
+    jmp out_end             ; yes: end the text; out_end returns for us
 
-; bip39_decode: parse the mnemonic in linebuf at offset Y. Words may be
-; abbreviated to their first 4 letters. On success returns C=0 with the seed
-; in buf and its length in A. Otherwise prints why and returns C=1.
-; Clobbers A, X, Y, buf, val, widx, wptr and the SHA-256 working memory.
+; bip39_decode: decode the mnemonic in the string at A/X into buf. Words may
+; be abbreviated to their first 4 letters, in either case, separated by any
+; number of spaces. On success returns C=0 with the seed in buf and its
+; length in A. On failure returns C=1 and an error code in A: E_BIP39_WORD
+; (with the word's number, from 1, in X), E_BIP39_TOOMANY, E_BIP39_COUNT or
+; E_BIP39_SUM. Clobbers X, Y, buf, val, widx, wptr and the SHA-256 working
+; memory.
 ;
 ; Each word's 11-bit index is written into buf, one after another, so buf
 ; ends up holding the seed followed by the checksum bits. The checksum is
 ; then recomputed from the seed part and compared.
 bip39_decode:
+    jsr in_start            ; start reading the string
     stz nwords              ; no words read yet
     lda #<buf               ; start writing bits
     ldx #>buf               ; at the first bit
     jsr bits_start          ; of buf
 @next:
-    jsr skip_spaces         ; Y = start of the next word
-    beq @end                ; end of line: no more words
+    jsr in_skip_spaces      ; move to the start of the next word
+    beq @end                ; NUL: no more words
     ; Copy the word into tok.
     stz toklen              ; tok is empty
 @letter:
-    lda linebuf,y           ; A = next character
-    beq @lookup             ; end of line: the word is complete
+    jsr in_get              ; A = next character
+    beq @lookup             ; NUL: the word is complete
     cmp #' '                ; a space?
     beq @lookup             ; yes: the word is complete
     jsr tolower             ; the word list is lowercase
@@ -107,15 +118,12 @@ bip39_decode:
     bcs @unknown            ; longer than any word
     sta tok,x               ; store the letter
     inc toklen              ; one more letter
-    iny                     ; next character in the line
     bra @letter
 @lookup:
     lda nwords              ; already 24 words?
     cmp #24
     bcs @toomany            ; yes: too many
-    phy                     ; keep our place in the line
     jsr wl_find             ; widx = index of the word in tok
-    ply                     ; back to our place in the line
     bcs @unknown            ; carry set: not in the word list
     lda widx                ; val = the word's index
     sta val
@@ -126,15 +134,11 @@ bip39_decode:
     inc nwords              ; one more word
     bra @next               ; and look for the next
 @toomany:
-    FAIL "ERR more than 24 words"
+    FAIL E_BIP39_TOOMANY
 @unknown:
-    PRINT "ERR unknown word "
-    lda nwords              ; A = words read before this one
-    inc a                   ; = this word's number, counting from 1
-    jsr print_dec8          ; print it
-    jsr newline             ; end the line
-    sec                     ; failure
-    rts
+    ldx nwords              ; X = words read before this one,
+    inx                     ; + 1 = this word's number
+    FAIL E_BIP39_WORD
 @end:
     ; The word count gives the seed size.
     lda nwords              ; A = number of words
@@ -144,10 +148,10 @@ bip39_decode:
     beq @countok            ; yes: X = the size index
     dex                     ; no: try the next smaller size
     bpl @count              ; until all 5 have been tried
-    FAIL "ERR need 12, 15, 18, 21 or 24 words"
+    FAIL E_BIP39_COUNT
 @countok:
     lda seed_sizes,x        ; A = seed length in bytes
-    sta seedlen2
+    sta enclen
     ; The checksum is the top seedlen/4 bits of the byte after the seed.
     lsr a                   ; divide by 4: A = number of
     lsr a                   ; checksum bits, 4-8
@@ -159,18 +163,18 @@ bip39_decode:
     dey                     ; once per checksum bit
     bne @mask               ; so the top Y bits are set
     sta csmask              ; e.g. 4 bits: %11110000
-    lda seedlen2            ; A = number of bytes to hash
+    lda enclen              ; A = number of bytes to hash
     jsr sha256_buf          ; sha_h = SHA-256 of the seed part of buf
-    ldx seedlen2            ; X = offset just after the seed
+    ldx enclen              ; X = offset just after the seed
     lda buf,x               ; A = the byte holding the checksum from the words
     eor sha_h               ; compare with the hash: differing bits are 1
     and csmask              ; look only at the checksum bits
     bne @badsum             ; any differ: wrong checksum
-    lda seedlen2            ; A = seed length, for the caller
+    lda enclen              ; A = seed length, for the caller
     clc                     ; success
     rts
 @badsum:
-    FAIL "ERR BIP-39 checksum invalid"
+    FAIL E_BIP39_SUM
 
 ; ---- Word list ----------------------------------------------------------------
 
@@ -225,14 +229,14 @@ wl_next:
 @done:
     rts
 
-; wl_print: print the word at wptr. Clobbers A, Y.
-wl_print:
+; wl_out: write the word at wptr to text. Clobbers A, Y.
+wl_out:
     ldy #0                  ; Y = position in the word
 @loop:
     lda (wptr),y            ; A = next letter, maybe with bit 7 set
-    pha                     ; keep it to check bit 7 after printing
+    pha                     ; keep it to check bit 7 after writing
     and #$7F                ; clear bit 7 to get plain ASCII
-    jsr putc                ; print the letter
+    jsr out_putc            ; write the letter
     iny                     ; next position
     pla                     ; the letter as stored
     bpl @loop               ; bit 7 clear: more letters follow
